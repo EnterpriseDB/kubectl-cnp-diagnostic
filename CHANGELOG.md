@@ -20,7 +20,38 @@ the README's "Checking for Updates & Upgrading" section for how to update.
 ## [Unreleased]
 
 Nothing pending yet — this section fills in as changes are made after
-1.3.1.
+1.3.2.
+
+## [1.3.2] - 2026-12-11
+
+Security fix, reported through our VDP program. Thanks to kta1kri for the
+report.
+
+- Fixed: pod, container, cluster and namespace names read back from the
+  cluster were used unchecked, both as output file-path segments and as
+  bare positional arguments to `kubectl`/`oc`. A pod name like
+  `--kubeconfig=<file>` was read by kubectl as a global flag rather than a
+  resource name, and a container name containing `../` could write outside
+  the collection bundle directory. Both require a hostile or compromised
+  Kubernetes API endpoint to pull off — a real apiserver only ever returns
+  RFC 1123-valid object names — but since this tool is commonly run from a
+  bastion host against many clusters' credentials at once, a single hostile
+  cluster could otherwise affect every other cluster collected from that
+  host. Every such name is now validated against Kubernetes' own DNS-1123
+  naming rules before it's used anywhere, and every remaining positional
+  pod/cluster name passed to `kubectl`/`oc` is now guarded (`pod/<name>`,
+  `<crd>/<name>`, or an explicit `--`) so it can never be reinterpreted as a
+  flag.
+- Fixed: per-database output directories were named directly after the
+  Postgres database name (`db_<datname>`). Unlike Kubernetes object names,
+  Postgres database names are quoted identifiers and can legally contain
+  `/` and `../` sequences — so a role with nothing more than `CREATEDB`
+  could create a database whose name escaped the collection bundle
+  directory when this tool wrote files for it. Per-database (and
+  `bdr_catalog`) directories and filenames are now keyed by the database's
+  own Postgres-assigned OID — always a plain integer, never attacker-chosen
+  — with the real name recorded inside the directory (`db_name.txt`) for
+  readability only, never used as a path.
 
 ## [1.3.1] - 2026-10-31
 

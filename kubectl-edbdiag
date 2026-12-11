@@ -20,8 +20,8 @@ set -uo pipefail
 # anyone can diff their copy against main byte-for-byte without guessing
 # whether they're on the latest fix.
 # ------------------------------------------------------------
-EDBDIAG_VERSION="1.3.1"
-EDBDIAG_RELEASED="2026-10-31"
+EDBDIAG_VERSION="1.3.2"
+EDBDIAG_RELEASED="2026-12-11"
 
 print_version() {
     local self_sha=""
@@ -242,6 +242,32 @@ collect_lines() {
 
 lower() { echo "$1" | tr '[:upper:]' '[:lower:]'; }
 
+# ------------------------------------------------------------
+# NAME VALIDATION (security hardening - RMT-3663 / DC-1142)
+#
+# Every namespace/cluster/pod/container "name" this script gets back from a
+# live kubectl/oc call is assumed to be a genuine Kubernetes object name,
+# and is used BOTH as a bare argument to further kubectl/oc calls AND as a
+# path segment in this tool's own output tree. A real kube-apiserver only
+# ever accepts such names in RFC 1123 subdomain form (lowercase
+# alphanumerics, '-', '.'; must start and end with an alphanumeric
+# character) - so a name that does NOT match that form never came from a
+# real, admission-validated Kubernetes object. It can only mean the API
+# endpoint being talked to is hostile, compromised, or a proxy that isn't
+# enforcing normal validation.
+#
+# An externally reported finding (RMT-3663) demonstrated exactly this with
+# a stub API server: a crafted container name containing "../" sequences
+# escaped this tool's own output directory, and a crafted pod name like
+# "--kubeconfig=<file>" was read by kubectl itself as a global flag rather
+# than a resource name, leading to code execution on the machine running
+# the collection. Reject anything that fails this check before it is ever
+# used, rather than trying to escape/sanitize it after the fact.
+is_valid_k8s_name() {
+    local name="$1"
+    [ -n "$name" ] && [ "${#name}" -le 253 ] && [[ "$name" =~ ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$ ]]
+}
+
 # Exit cleanly from any prompt if the user types q/quit/exit instead of a
 # valid choice, rather than silently falling through to a default.
 check_quit() {
@@ -259,11 +285,25 @@ check_quit() {
 #   save_container_log <namespace> <pod> <container> <nested_dir>
 save_container_log() {
     local ns="$1" pod="$2" container="$3" nested_dir="$4"
+
+    # Both the pod and container name end up as path segments below
+    # ($flat_name, "$nested_dir/${container}.log") as well as kubectl
+    # arguments - reject anything that isn't a real Kubernetes name before
+    # either use (RMT-3663 / DC-1142).
+    if ! is_valid_k8s_name "$pod" || ! is_valid_k8s_name "$container"; then
+        echo "  WARNING: skipping log collection for pod '${pod}' container '${container}' in namespace '${ns}' - name fails Kubernetes naming validation (possible hostile API response)." >&2
+        return
+    fi
+
     local flat_name="${ns}__${pod}__${container}"
 
-    "$KCMD" logs "$pod" -n "$ns" -c "$container" \
+    # "pod/${pod}" (TYPE/NAME form) instead of a bare "$pod": this keeps the
+    # positional argument from ever starting with '-', so it can never be
+    # misparsed as a kubectl/oc flag even if $pod somehow still looked
+    # flag-like despite the check above.
+    "$KCMD" logs "pod/${pod}" -n "$ns" -c "$container" \
         > "$nested_dir/${container}.log" 2>/dev/null || true
-    "$KCMD" logs "$pod" -n "$ns" -c "$container" --previous \
+    "$KCMD" logs "pod/${pod}" -n "$ns" -c "$container" --previous \
         > "$nested_dir/${container}_previous.log" 2>/dev/null || true
 
     cp -f "$nested_dir/${container}.log" "$PODLOGS_DIR/${flat_name}.log" 2>/dev/null || true
@@ -275,14 +315,20 @@ save_container_log() {
 save_all_pod_logs() {
     local ns="$1" pod="$2" nested_dir="$3"
     local containers
-    containers=$("$KCMD" get pod "$pod" -n "$ns" \
+
+    if ! is_valid_k8s_name "$pod"; then
+        echo "  WARNING: skipping log collection for pod '${pod}' in namespace '${ns}' - name fails Kubernetes naming validation (possible hostile API response)." >&2
+        return
+    fi
+
+    containers=$("$KCMD" get "pod/${pod}" -n "$ns" \
         -o jsonpath='{range .spec.containers[*]}{.name}{" "}{end}{range .spec.initContainers[*]}{.name}{" "}{end}' \
         2>/dev/null)
 
     if [ -z "$containers" ]; then
         # Fall back to a single unnamed log capture if container discovery
         # itself failed for some reason, so pod-logs is never silently empty.
-        "$KCMD" logs "$pod" -n "$ns" > "$nested_dir/pod.log" 2>/dev/null || true
+        "$KCMD" logs "pod/${pod}" -n "$ns" > "$nested_dir/pod.log" 2>/dev/null || true
         cp -f "$nested_dir/pod.log" "$PODLOGS_DIR/${ns}__${pod}.log" 2>/dev/null || true
         return
     fi
@@ -304,17 +350,26 @@ build_fallback_cluster_status() {
     local phase phaseReason instances readyInstances currentPrimary targetPrimary
     local image systemID timelineID writeService readService
 
-    phase=$("$KCMD" get "$CLUSTER_RES" "$cluster" -n "$ns" -o jsonpath='{.status.phase}' 2>/dev/null)
-    phaseReason=$("$KCMD" get "$CLUSTER_RES" "$cluster" -n "$ns" -o jsonpath='{.status.phaseReason}' 2>/dev/null)
-    instances=$("$KCMD" get "$CLUSTER_RES" "$cluster" -n "$ns" -o jsonpath='{.status.instances}' 2>/dev/null)
-    readyInstances=$("$KCMD" get "$CLUSTER_RES" "$cluster" -n "$ns" -o jsonpath='{.status.readyInstances}' 2>/dev/null)
-    currentPrimary=$("$KCMD" get "$CLUSTER_RES" "$cluster" -n "$ns" -o jsonpath='{.status.currentPrimary}' 2>/dev/null)
-    targetPrimary=$("$KCMD" get "$CLUSTER_RES" "$cluster" -n "$ns" -o jsonpath='{.status.targetPrimary}' 2>/dev/null)
-    image=$("$KCMD" get "$CLUSTER_RES" "$cluster" -n "$ns" -o jsonpath='{.status.image}' 2>/dev/null)
-    systemID=$("$KCMD" get "$CLUSTER_RES" "$cluster" -n "$ns" -o jsonpath='{.status.systemID}' 2>/dev/null)
-    timelineID=$("$KCMD" get "$CLUSTER_RES" "$cluster" -n "$ns" -o jsonpath='{.status.timelineID}' 2>/dev/null)
-    writeService=$("$KCMD" get "$CLUSTER_RES" "$cluster" -n "$ns" -o jsonpath='{.status.writeService}' 2>/dev/null)
-    readService=$("$KCMD" get "$CLUSTER_RES" "$cluster" -n "$ns" -o jsonpath='{.status.readService}' 2>/dev/null)
+    if ! is_valid_k8s_name "$ns" || ! is_valid_k8s_name "$cluster"; then
+        echo "# ERROR: namespace '${ns}' or cluster '${cluster}' fails Kubernetes naming validation - refusing to query (possible hostile API response)."
+        return
+    fi
+
+    # "${CLUSTER_RES}/${cluster}" (TYPE/NAME form) rather than two bare
+    # positional args: the combined token always starts with the trusted
+    # ${CLUSTER_RES} literal, so it can never be misparsed as a kubectl/oc
+    # flag no matter what $cluster contains (RMT-3663 / DC-1142).
+    phase=$("$KCMD" get "${CLUSTER_RES}/${cluster}" -n "$ns" -o jsonpath='{.status.phase}' 2>/dev/null)
+    phaseReason=$("$KCMD" get "${CLUSTER_RES}/${cluster}" -n "$ns" -o jsonpath='{.status.phaseReason}' 2>/dev/null)
+    instances=$("$KCMD" get "${CLUSTER_RES}/${cluster}" -n "$ns" -o jsonpath='{.status.instances}' 2>/dev/null)
+    readyInstances=$("$KCMD" get "${CLUSTER_RES}/${cluster}" -n "$ns" -o jsonpath='{.status.readyInstances}' 2>/dev/null)
+    currentPrimary=$("$KCMD" get "${CLUSTER_RES}/${cluster}" -n "$ns" -o jsonpath='{.status.currentPrimary}' 2>/dev/null)
+    targetPrimary=$("$KCMD" get "${CLUSTER_RES}/${cluster}" -n "$ns" -o jsonpath='{.status.targetPrimary}' 2>/dev/null)
+    image=$("$KCMD" get "${CLUSTER_RES}/${cluster}" -n "$ns" -o jsonpath='{.status.image}' 2>/dev/null)
+    systemID=$("$KCMD" get "${CLUSTER_RES}/${cluster}" -n "$ns" -o jsonpath='{.status.systemID}' 2>/dev/null)
+    timelineID=$("$KCMD" get "${CLUSTER_RES}/${cluster}" -n "$ns" -o jsonpath='{.status.timelineID}' 2>/dev/null)
+    writeService=$("$KCMD" get "${CLUSTER_RES}/${cluster}" -n "$ns" -o jsonpath='{.status.writeService}' 2>/dev/null)
+    readService=$("$KCMD" get "${CLUSTER_RES}/${cluster}" -n "$ns" -o jsonpath='{.status.readService}' 2>/dev/null)
 
     echo "# FALLBACK cluster status - the '${OP_CMD}' kubectl plugin was not found on the"
     echo "# machine that ran this collection, so this was built directly from the Cluster CR"
@@ -346,7 +401,7 @@ build_fallback_cluster_status() {
     # plain sed instead of pulling in a jq dependency this script doesn't
     # otherwise need.
     echo "Certificate expirations"
-    CERT_JSON=$("$KCMD" get "$CLUSTER_RES" "$cluster" -n "$ns" \
+    CERT_JSON=$("$KCMD" get "${CLUSTER_RES}/${cluster}" -n "$ns" \
         -o jsonpath='{.status.certificates.expirations}' 2>/dev/null)
     if [ -n "$CERT_JSON" ] && [ "$CERT_JSON" != "{}" ]; then
         echo "$CERT_JSON" | sed -e 's/^{//' -e 's/}$//' -e 's/","/"\n"/g' | \
@@ -375,6 +430,12 @@ run_pgd_native() {
     local exec_ns="$1" exec_pod="$2" dsn_db="$3" outfile="$4" candidates="$5"
     local cmd out rc last_out="" last_cmd=""
     local tried=()
+
+    if ! is_valid_k8s_name "$exec_ns" || ! is_valid_k8s_name "$exec_pod"; then
+        echo "# Skipped: pod reference (namespace='${exec_ns}' name='${exec_pod}') fails Kubernetes naming validation - refusing to exec (possible hostile API response)." > "$outfile"
+        return 1
+    fi
+
     local IFS='|'
     for cmd in $candidates; do
         unset IFS
@@ -388,7 +449,7 @@ run_pgd_native() {
         # given, forcing TCP - fails outright ("Peer authentication failed
         # for user '1000850000'" / "no password supplied") regardless of
         # which subcommand or database is otherwise correct.
-        out=$("$KCMD" exec -n "$exec_ns" "$exec_pod" -c postgres -- \
+        out=$("$KCMD" exec -n "$exec_ns" "pod/${exec_pod}" -c postgres -- \
             pgd $cmd --dsn "user=postgres dbname=${dsn_db}" 2>&1)
         rc=$?
         last_out="$out"
@@ -505,6 +566,19 @@ echo ""
 # ------------------------------------------------------------
 TARGETS=()   # each entry: "namespace|clustername"
 
+# Single choke point for adding to TARGETS, used by every scope path below
+# (interactive and non-interactive, all/namespace/single) so each one gets
+# the same Kubernetes-name validation without repeating the check at every
+# call site (RMT-3663 / DC-1142).
+add_target_if_valid() {
+    local ns="$1" name="$2"
+    if ! is_valid_k8s_name "$ns" || ! is_valid_k8s_name "$name"; then
+        echo "  WARNING: skipping cluster with namespace='${ns}' name='${name}' - fails Kubernetes naming validation (possible hostile API response)." >&2
+        return
+    fi
+    TARGETS+=("${ns}|${name}")
+}
+
 collect_lines ALL_CLUSTERS_RAW <<< "$("$KCMD" get "$CLUSTER_RES" -A --no-headers \
     -o custom-columns="NS:.metadata.namespace,NAME:.metadata.name" 2>/dev/null)"
 
@@ -548,7 +622,7 @@ if [ -n "$PRESET_SCOPE" ]; then
             for entry in "${ALL_CLUSTERS_RAW[@]}"; do
                 NS=$(awk '{print $1}' <<< "$entry")
                 NAME=$(awk '{print $2}' <<< "$entry")
-                TARGETS+=("${NS}|${NAME}")
+                add_target_if_valid "$NS" "$NAME"
             done
             ;;
         namespace)
@@ -559,7 +633,7 @@ if [ -n "$PRESET_SCOPE" ]; then
             for entry in "${ALL_CLUSTERS_RAW[@]}"; do
                 NS=$(awk '{print $1}' <<< "$entry")
                 NAME=$(awk '{print $2}' <<< "$entry")
-                [ "$NS" = "$PRESET_NAMESPACE" ] && TARGETS+=("${NS}|${NAME}")
+                [ "$NS" = "$PRESET_NAMESPACE" ] && add_target_if_valid "$NS" "$NAME"
             done
             if [ ${#TARGETS[@]} -eq 0 ]; then
                 echo "ERROR: No ${VARIANT_LABEL} clusters found in namespace '${PRESET_NAMESPACE}'." >&2
@@ -571,7 +645,7 @@ if [ -n "$PRESET_SCOPE" ]; then
                 echo "ERROR: --scope=single requires both --namespace=<name> and --cluster=<name>." >&2
                 exit 1
             fi
-            TARGETS+=("${PRESET_NAMESPACE}|${PRESET_CLUSTER}")
+            add_target_if_valid "$PRESET_NAMESPACE" "$PRESET_CLUSTER"
             ;;
         *)
             echo "ERROR: --scope must be one of: all, namespace, single (got '${PRESET_SCOPE}')." >&2
@@ -588,7 +662,7 @@ elif [ "$IS_PGD" = true ]; then
         check_quit "$NAMESPACE"
         read -rp "Enter the Cluster (node) Name (or q to quit): " CLUSTER_NAME
         check_quit "$CLUSTER_NAME"
-        TARGETS+=("${NAMESPACE}|${CLUSTER_NAME}")
+        add_target_if_valid "$NAMESPACE" "$CLUSTER_NAME"
     else
         echo "Detected PGD4K node clusters:"
         for i in "${!ALL_CLUSTERS_RAW[@]}"; do
@@ -612,7 +686,7 @@ elif [ "$IS_PGD" = true ]; then
                 for entry in "${ALL_CLUSTERS_RAW[@]}"; do
                     NS=$(awk '{print $1}' <<< "$entry")
                     NAME=$(awk '{print $2}' <<< "$entry")
-                    [ "$NS" = "$SCOPE_NS" ] && TARGETS+=("${NS}|${NAME}")
+                    [ "$NS" = "$SCOPE_NS" ] && add_target_if_valid "$NS" "$NAME"
                 done
                 ;;
             3)
@@ -620,13 +694,13 @@ elif [ "$IS_PGD" = true ]; then
                 check_quit "$NAMESPACE"
                 read -rp "Enter the Cluster Name (or q to quit): " CLUSTER_NAME
                 check_quit "$CLUSTER_NAME"
-                TARGETS+=("${NAMESPACE}|${CLUSTER_NAME}")
+                add_target_if_valid "$NAMESPACE" "$CLUSTER_NAME"
                 ;;
             *)
                 for entry in "${ALL_CLUSTERS_RAW[@]}"; do
                     NS=$(awk '{print $1}' <<< "$entry")
                     NAME=$(awk '{print $2}' <<< "$entry")
-                    TARGETS+=("${NS}|${NAME}")
+                    add_target_if_valid "$NS" "$NAME"
                 done
                 ;;
         esac
@@ -648,7 +722,7 @@ else
         for entry in "${ALL_CLUSTERS_RAW[@]}"; do
             NS=$(awk '{print $1}' <<< "$entry")
             NAME=$(awk '{print $2}' <<< "$entry")
-            TARGETS+=("${NS}|${NAME}")
+            add_target_if_valid "$NS" "$NAME"
         done
     else
         if [ ${#ALL_CLUSTERS_RAW[@]} -gt 0 ]; then
@@ -679,7 +753,7 @@ else
             read -rp "Enter the Cluster Name (or q to quit): " CLUSTER_NAME
             check_quit "$CLUSTER_NAME"
         fi
-        TARGETS+=("${NAMESPACE}|${CLUSTER_NAME}")
+        add_target_if_valid "$NAMESPACE" "$CLUSTER_NAME"
     fi
 fi
 
@@ -821,16 +895,21 @@ fi
 if [ -n "$OP_POD_INFO" ]; then
     OP_NS=$(awk '{print $1}' <<< "$OP_POD_INFO")
     OP_POD_NAME=$(awk '{print $2}' <<< "$OP_POD_INFO")
-    echo "  Found operator pod: ${OP_POD_NAME} (ns: ${OP_NS})"
 
-    "$KCMD" get pod "$OP_POD_NAME" -n "$OP_NS" \
-        -o jsonpath='{.spec.containers[0].image}' \
-        > "$MAIN_DIR/operator_info/operator_version.txt" 2>&1 || true
+    if ! is_valid_k8s_name "$OP_NS" || ! is_valid_k8s_name "$OP_POD_NAME"; then
+        echo "  WARNING: operator pod reference (namespace='${OP_NS}' name='${OP_POD_NAME}') fails Kubernetes naming validation - skipping operator-level collection (possible hostile API response)." >&2
+    else
+        echo "  Found operator pod: ${OP_POD_NAME} (ns: ${OP_NS})"
 
-    "$KCMD" get deployment -n "$OP_NS" -o yaml \
-        > "$MAIN_DIR/operator_info/operator_manifest.yaml" 2>&1 || true
+        "$KCMD" get "pod/${OP_POD_NAME}" -n "$OP_NS" \
+            -o jsonpath='{.spec.containers[0].image}' \
+            > "$MAIN_DIR/operator_info/operator_version.txt" 2>&1 || true
 
-    save_all_pod_logs "$OP_NS" "$OP_POD_NAME" "$MAIN_DIR/operator_info/logs"
+        "$KCMD" get deployment -n "$OP_NS" -o yaml \
+            > "$MAIN_DIR/operator_info/operator_manifest.yaml" 2>&1 || true
+
+        save_all_pod_logs "$OP_NS" "$OP_POD_NAME" "$MAIN_DIR/operator_info/logs"
+    fi
 else
     echo "  WARNING: Operator pod not found - skipping operator-level collection."
 fi
@@ -855,9 +934,13 @@ BARMAN_POD_INFO=$(find_op_pod_by_name "barman-cloud")
 if [ -n "$BARMAN_POD_INFO" ]; then
     B_NS=$(awk '{print $1}' <<< "$BARMAN_POD_INFO")
     B_NAME=$(awk '{print $2}' <<< "$BARMAN_POD_INFO")
-    "$KCMD" get pod "$B_NAME" -n "$B_NS" \
-        -o jsonpath='{.spec.containers[0].image}' \
-        > "$MAIN_DIR/operator_info/barman_plugin_version.txt" 2>&1 || true
+    if is_valid_k8s_name "$B_NS" && is_valid_k8s_name "$B_NAME"; then
+        "$KCMD" get "pod/${B_NAME}" -n "$B_NS" \
+            -o jsonpath='{.spec.containers[0].image}' \
+            > "$MAIN_DIR/operator_info/barman_plugin_version.txt" 2>&1 || true
+    else
+        echo "  WARNING: barman-cloud pod reference (namespace='${B_NS}' name='${B_NAME}') fails Kubernetes naming validation - skipping (possible hostile API response)." >&2
+    fi
 fi
 
 "$KCMD" get pv > "$MAIN_DIR/storage/all_pv_list.txt" 2>&1 || true
@@ -872,6 +955,17 @@ FIRST_PGD_POD_DB=""
 collect_cluster() {
     local NAMESPACE="$1"
     local CLUSTER_NAME="$2"
+
+    # Belt-and-suspenders: add_target_if_valid() already filtered TARGETS
+    # before this was ever called, but this function builds output paths
+    # and kubectl arguments directly from these two values, so it checks
+    # again rather than trusting a caller it doesn't control (RMT-3663 /
+    # DC-1142).
+    if ! is_valid_k8s_name "$NAMESPACE" || ! is_valid_k8s_name "$CLUSTER_NAME"; then
+        echo "ERROR: skipping cluster - namespace '${NAMESPACE}' or cluster name '${CLUSTER_NAME}' fails Kubernetes naming validation (possible hostile API response)." >&2
+        return
+    fi
+
     local CDIR="$MAIN_DIR/clusters/${NAMESPACE}__${CLUSTER_NAME}"
     mkdir -p "$CDIR/cluster_info" "$CDIR/pods"
 
@@ -879,7 +973,7 @@ collect_cluster() {
 
     # ---- Cluster-level diagnostics ----
     if [ "$YQ_AVAILABLE" = true ]; then
-        "$KCMD" get "$CLUSTER_RES" "$CLUSTER_NAME" -n "$NAMESPACE" -o yaml 2>/dev/null | \
+        "$KCMD" get "${CLUSTER_RES}/${CLUSTER_NAME}" -n "$NAMESPACE" -o yaml 2>/dev/null | \
             yq 'del(.status,
                     .metadata.uid,
                     .metadata.selfLink,
@@ -890,7 +984,7 @@ collect_cluster() {
             > "$CDIR/cluster_info/cluster_definition_clean.yaml" 2>/dev/null || true
     fi
 
-    "$KCMD" get "$CLUSTER_RES" "$CLUSTER_NAME" -n "$NAMESPACE" -o yaml \
+    "$KCMD" get "${CLUSTER_RES}/${CLUSTER_NAME}" -n "$NAMESPACE" -o yaml \
         > "$CDIR/cluster_info/cluster_definition_full.yaml" 2>&1 || true
 
     # Uses PLUGIN_AVAILABLE (detected once, above, from the real
@@ -902,14 +996,17 @@ collect_cluster() {
     # empty file - the same class of bug already fixed for
     # backups_summary.txt.
     if [ "$PLUGIN_AVAILABLE" = true ]; then
-        "$KCMD" "$OP_CMD" status "$CLUSTER_NAME" -n "$NAMESPACE" \
+        # "$OP_CMD status" is a plugin subcommand, not core kubectl
+        # get/describe, so it has no TYPE/NAME form - guard the positional
+        # cluster name with an explicit "--" instead (RMT-3663 / DC-1142).
+        "$KCMD" "$OP_CMD" status -n "$NAMESPACE" -- "$CLUSTER_NAME" \
             > "$CDIR/cluster_info/cluster_status.txt" 2>&1 || true
     else
         build_fallback_cluster_status "$NAMESPACE" "$CLUSTER_NAME" \
             > "$CDIR/cluster_info/cluster_status.txt" 2>/dev/null || true
     fi
 
-    "$KCMD" describe "$CLUSTER_RES" "$CLUSTER_NAME" -n "$NAMESPACE" \
+    "$KCMD" describe "${CLUSTER_RES}/${CLUSTER_NAME}" -n "$NAMESPACE" \
         > "$CDIR/cluster_info/cluster_describe.txt" 2>&1 || true
 
     # Scoped to THIS cluster via the label the operator itself puts on the
@@ -982,17 +1079,22 @@ collect_cluster() {
     fi
 
     for POD in $PODS; do
+        if ! is_valid_k8s_name "$POD"; then
+            echo "  WARNING: skipping pod '${POD}' - fails Kubernetes naming validation (possible hostile API response)." >&2
+            continue
+        fi
+
         echo "  --- Processing Pod: $POD ---"
         local POD_DIR="$CDIR/pods/$POD"
         mkdir -p "$POD_DIR/postgresql"
 
-        "$KCMD" describe pod "$POD" -n "$NAMESPACE" \
+        "$KCMD" describe "pod/${POD}" -n "$NAMESPACE" \
             > "$POD_DIR/describe_result.txt" 2>&1 || true
 
         # OpenShift SCC + assigned UID (empty/no-op on vanilla Kubernetes) -
         # needed to confirm a pod's assigned UID against the PV's on-disk
         # PGDATA ownership when diagnosing "chmod: operation not permitted".
-        "$KCMD" get pod "$POD" -n "$NAMESPACE" \
+        "$KCMD" get "pod/${POD}" -n "$NAMESPACE" \
             -o jsonpath='{.metadata.annotations.openshift\.io/scc}{"\n"}{.spec.securityContext}{"\n"}' \
             > "$POD_DIR/scc_and_security_context.txt" 2>&1 || true
 
@@ -1002,18 +1104,30 @@ collect_cluster() {
         save_all_pod_logs "$NAMESPACE" "$POD" "$POD_DIR/postgresql"
 
         run_pod_sql() {
-            "$KCMD" exec -n "$NAMESPACE" "$POD" -c postgres -- \
+            "$KCMD" exec -n "$NAMESPACE" "pod/${POD}" -c postgres -- \
                 psql -U postgres -c "$1" > "$POD_DIR/postgresql/$2" 2>/dev/null || true
         }
 
         # Discovered here (rather than after the PGD block below) because
         # PGD_DB discovery, right below, needs this list to find which
         # database actually has the bdr extension.
+        #
+        # Fetched as "oid|datname" pairs (-tA unaligned, '|'-delimited),
+        # one per line, rather than a bare xargs-flattened datname list: a
+        # database name is a Postgres identifier, not a Kubernetes object
+        # name, so (unlike pod/cluster/namespace names above) it can legally
+        # contain characters - including "/" and ".." sequences, via a
+        # quoted identifier - that are unsafe to use directly as a path
+        # segment. A role with only LOGIN CREATEDB can create exactly such
+        # a database (confirmed: RMT-3663 / DC-1142). The datname is still
+        # what is used below to connect; the oid - assigned internally by
+        # Postgres as a plain integer, never attacker-chosen text - is what
+        # names this database's output directory instead.
         local DB_LIST
-        DB_LIST=$("$KCMD" exec -n "$NAMESPACE" "$POD" -c postgres -- \
-            psql -U postgres -t -c \
-            "SELECT datname FROM pg_database WHERE datallowconn AND datname NOT LIKE 'template%';" \
-            2>/dev/null | xargs)
+        DB_LIST=$("$KCMD" exec -n "$NAMESPACE" "pod/${POD}" -c postgres -- \
+            psql -U postgres -tA -F'|' -c \
+            "SELECT oid, datname FROM pg_database WHERE datallowconn AND datname NOT LIKE 'template%' ORDER BY datname;" \
+            2>/dev/null)
 
         run_pod_sql "SELECT version();"                  "db_version.out"
         run_pod_sql "SHOW ALL;"                           "show_all.out"
@@ -1057,19 +1171,20 @@ ORDER BY (state='Total') ASC, count DESC;"
             # DB_LIST above; fall back to "app" (the CNP/PGD4K bootstrap
             # default) if none of them report the extension.
             PGD_DB=""
-            for CANDIDATE_DB in $DB_LIST; do
-                HAS_BDR=$("$KCMD" exec -n "$NAMESPACE" "$POD" -c postgres -- \
+            while IFS='|' read -r CANDIDATE_OID CANDIDATE_DB; do
+                [ -z "$CANDIDATE_DB" ] && continue
+                HAS_BDR=$("$KCMD" exec -n "$NAMESPACE" "pod/${POD}" -c postgres -- \
                     psql -U postgres -d "$CANDIDATE_DB" -tA -c \
                     "SELECT 1 FROM pg_extension WHERE extname = 'bdr';" 2>/dev/null)
                 if [ "$HAS_BDR" = "1" ]; then
                     PGD_DB="$CANDIDATE_DB"
                     break
                 fi
-            done
+            done <<< "$DB_LIST"
             [ -z "$PGD_DB" ] && PGD_DB="app"
 
             run_pod_sql_pgd() {
-                "$KCMD" exec -n "$NAMESPACE" "$POD" -c postgres -- \
+                "$KCMD" exec -n "$NAMESPACE" "pod/${POD}" -c postgres -- \
                     psql -U postgres -d "$PGD_DB" -c "$1" > "$POD_DIR/postgresql/$2" 2>/dev/null || true
             }
 
@@ -1105,7 +1220,7 @@ ORDER BY event_time DESC LIMIT 200;"                                 "bdr_write_
             # just once for the group) since nodes can briefly run different
             # versions mid rolling-upgrade, and this is the first thing to
             # check if any pgd_* file below comes back empty/unexpected.
-            "$KCMD" exec -n "$NAMESPACE" "$POD" -c postgres -- \
+            "$KCMD" exec -n "$NAMESPACE" "pod/${POD}" -c postgres -- \
                 pgd --version > "$POD_DIR/postgresql/pgd_cli_version.out" 2>&1 || true
 
             # Native CLI, per-node view (complements the one-shot group CLI
@@ -1144,29 +1259,46 @@ ORDER BY event_time DESC LIMIT 200;"                                 "bdr_write_
             # very large. This matches Lasso's own list, which also excludes
             # conflict_history/event_history entirely.
             mkdir -p "$POD_DIR/postgresql/bdr_catalog"
-            BDR_ENUM_SQL="SELECT c.relname FROM pg_catalog.pg_class c \
+            # Fetched as "oid|relname" pairs, same reasoning as the
+            # per-database directories above: these filenames are now keyed
+            # by the relation's own Postgres-assigned oid (always a plain
+            # integer) rather than its name text, with a manifest mapping
+            # oid back to the real relation name for readability
+            # (RMT-3663 / DC-1142).
+            BDR_ENUM_SQL="SELECT c.oid, c.relname FROM pg_catalog.pg_class c \
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
 WHERE n.nspname = 'bdr' AND c.relkind IN ('r','v') \
-AND c.relname !~ '_part_[0-9]+_[0-9]+\$' ORDER BY 1;"
-            BDR_OBJECTS=$("$KCMD" exec -n "$NAMESPACE" "$POD" -c postgres -- \
-                psql -U postgres -d "$PGD_DB" -tA -c "$BDR_ENUM_SQL" 2>/dev/null)
+AND c.relname !~ '_part_[0-9]+_[0-9]+\$' ORDER BY 2;"
+            BDR_OBJECTS=$("$KCMD" exec -n "$NAMESPACE" "pod/${POD}" -c postgres -- \
+                psql -U postgres -d "$PGD_DB" -tA -F'|' -c "$BDR_ENUM_SQL" 2>/dev/null)
             if [ -n "$BDR_OBJECTS" ]; then
-                for BDR_OBJ in $BDR_OBJECTS; do
-                    run_pod_sql_pgd "SELECT * FROM bdr.${BDR_OBJ};" "bdr_catalog/${BDR_OBJ}.out"
-                done
+                : > "$POD_DIR/postgresql/bdr_catalog/_manifest.txt"
+                while IFS='|' read -r BDR_OID BDR_OBJ; do
+                    [ -z "$BDR_OBJ" ] && continue
+                    [[ "$BDR_OID" =~ ^[0-9]+$ ]] || continue
+                    echo "${BDR_OID}: ${BDR_OBJ}" >> "$POD_DIR/postgresql/bdr_catalog/_manifest.txt"
+                    run_pod_sql_pgd "SELECT * FROM bdr.${BDR_OBJ};" "bdr_catalog/${BDR_OID}.out"
+                done <<< "$BDR_OBJECTS"
             else
                 echo "  WARNING: Could not enumerate bdr.* catalog objects on ${POD} - bdr_catalog/ will be empty."
             fi
         fi
 
-        for DB in $DB_LIST; do
-            echo "     -> Collecting from Database: $DB"
-            local DB_SUBDIR="$POD_DIR/postgresql/db_${DB}"
+        while IFS='|' read -r DB_OID DB_NAME; do
+            [ -z "$DB_NAME" ] && continue
+            [[ "$DB_OID" =~ ^[0-9]+$ ]] || continue
+            echo "     -> Collecting from Database: $DB_NAME"
+            # Directory keyed by oid, not datname text - see the DB_LIST
+            # comment above (RMT-3663 / DC-1142). db_name.txt preserves the
+            # human-readable name since the directory itself no longer
+            # carries it.
+            local DB_SUBDIR="$POD_DIR/postgresql/db_${DB_OID}"
             mkdir -p "$DB_SUBDIR"
+            echo "$DB_NAME" > "$DB_SUBDIR/db_name.txt"
 
             run_db_sql() {
-                "$KCMD" exec -n "$NAMESPACE" "$POD" -c postgres -- \
-                    psql -U postgres -d "$DB" -c "$1" > "$DB_SUBDIR/$2" 2>/dev/null || true
+                "$KCMD" exec -n "$NAMESPACE" "pod/${POD}" -c postgres -- \
+                    psql -U postgres -d "$DB_NAME" -c "$1" > "$DB_SUBDIR/$2" 2>/dev/null || true
             }
 
             run_db_sql "SELECT * FROM pg_available_extensions WHERE installed_version IS NOT NULL;" \
@@ -1216,7 +1348,7 @@ WHERE NOT blocked_locks.granted;"
 FROM pg_stat_activity AS activity \
 JOIN pg_stat_activity AS blocking ON blocking.pid = ANY(pg_blocking_pids(activity.pid));"
             run_db_sql "$BLOCK_Q2" "blocking_summary.out"
-        done
+        done <<< "$DB_LIST"
     done
 }
 
@@ -1227,7 +1359,8 @@ done
 # ------------------------------------------------------------
 # 6. PGD/BDR GROUP-WIDE DIAGNOSTICS (once, via one representative node)
 # ------------------------------------------------------------
-if [ "$IS_PGD" = true ] && [ -n "$FIRST_PGD_POD_NAME" ]; then
+if [ "$IS_PGD" = true ] && [ -n "$FIRST_PGD_POD_NAME" ] && \
+   { is_valid_k8s_name "$FIRST_PGD_POD_NS" && is_valid_k8s_name "$FIRST_PGD_POD_NAME"; }; then
     echo ""
     echo "=== Collecting PGD/BDR group-wide diagnostics (via ${FIRST_PGD_POD_NAME}) ==="
     GDIR="$MAIN_DIR/pgd_group_info"
@@ -1252,7 +1385,7 @@ if [ "$IS_PGD" = true ] && [ -n "$FIRST_PGD_POD_NAME" ]; then
     # replication show, raft show, events show) works identically on both
     # versions - the ONLY genuine version difference found is `check-health`,
     # a legacy top-level command that 6.x removed outright.
-    PGD_CLI_VERSION_RAW=$("$KCMD" exec -n "$FIRST_PGD_POD_NS" "$FIRST_PGD_POD_NAME" -c postgres -- \
+    PGD_CLI_VERSION_RAW=$("$KCMD" exec -n "$FIRST_PGD_POD_NS" "pod/${FIRST_PGD_POD_NAME}" -c postgres -- \
         pgd --version 2>&1)
     echo "$PGD_CLI_VERSION_RAW" > "$GDIR/pgd_cli_version.out"
     PGD_CLI_MAJOR=$(echo "$PGD_CLI_VERSION_RAW" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 | cut -d. -f1)
@@ -1283,7 +1416,7 @@ if [ "$IS_PGD" = true ] && [ -n "$FIRST_PGD_POD_NAME" ]; then
     # there is no "list all" verb. Query the underlying catalog directly
     # instead - it works the same on every PGD version, and an empty result
     # is normal/expected on clusters with no custom durability rule defined.
-    "$KCMD" exec -n "$FIRST_PGD_POD_NS" "$FIRST_PGD_POD_NAME" -c postgres -- \
+    "$KCMD" exec -n "$FIRST_PGD_POD_NS" "pod/${FIRST_PGD_POD_NAME}" -c postgres -- \
         psql -U postgres -d "$PGD_GROUP_DB" -c "SELECT * FROM bdr.commit_scopes;" \
         > "$GDIR/pgd_commit_scopes.out" 2>&1 || true
 
@@ -1344,9 +1477,13 @@ if [ "$IS_PGD" = true ] && [ -n "$FIRST_PGD_POD_NAME" ]; then
                 [ -z "${line// /}" ] && continue
                 P_NS=$(awk '{print $1}' <<< "$line")
                 P_NAME=$(awk '{print $2}' <<< "$line")
+                if ! is_valid_k8s_name "$P_NS" || ! is_valid_k8s_name "$P_NAME"; then
+                    echo "  WARNING: skipping PGD Proxy pod with namespace='${P_NS}' name='${P_NAME}' - fails Kubernetes naming validation (possible hostile API response)." >&2
+                    continue
+                fi
                 PDIR="$GDIR/proxy_pods/${P_NS}__${P_NAME}"
                 mkdir -p "$PDIR"
-                "$KCMD" describe pod "$P_NAME" -n "$P_NS" > "$PDIR/describe_result.txt" 2>&1 || true
+                "$KCMD" describe "pod/${P_NAME}" -n "$P_NS" > "$PDIR/describe_result.txt" 2>&1 || true
                 save_all_pod_logs "$P_NS" "$P_NAME" "$PDIR"
             done <<< "$PROXY_PODS_RAW"
         else
